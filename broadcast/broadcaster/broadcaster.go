@@ -46,6 +46,14 @@ type cacheEntry struct {
 	timestamp time.Time
 }
 
+// pooledRelay holds one persistent outbound connection. The mutex serialises
+// connect attempts for this URL only, so a slow relay does not block the others.
+type pooledRelay struct {
+	mu       sync.Mutex
+	relay    *nostr.Relay
+	lastUsed time.Time
+}
+
 type Broadcaster struct {
 	relayProvider   RelayProvider
 	resultTracker   PublishResultTracker
@@ -69,6 +77,10 @@ type Broadcaster struct {
 	cacheTTL     time.Duration
 	cacheHits    int64
 	cacheMisses  int64
+	// Persistent outbound connections, one per relay URL. Reusing them avoids a
+	// full TLS handshake for every event x relay, which dominated CPU usage.
+	relayPool   map[string]*pooledRelay
+	relayPoolMu sync.Mutex
 }
 
 func NewBroadcaster(relayProvider RelayProvider, resultTracker PublishResultTracker, mandatoryRelays []string, workerCount int, cacheTTL time.Duration) *Broadcaster {
@@ -102,6 +114,7 @@ func NewBroadcaster(relayProvider RelayProvider, resultTracker PublishResultTrac
 		cacheTTL:        cacheTTL,
 		cacheHits:       0,
 		cacheMisses:     0,
+		relayPool:       make(map[string]*pooledRelay),
 	}
 }
 
@@ -116,6 +129,10 @@ func (b *Broadcaster) Start() {
 	// Start cache cleanup goroutine
 	b.wg.Add(1)
 	go b.cacheCleanup()
+
+	// Start idle connection cleanup goroutine
+	b.wg.Add(1)
+	go b.relayPoolCleanup()
 }
 
 // Stop gracefully shuts down the worker pool
@@ -124,6 +141,7 @@ func (b *Broadcaster) Stop() {
 	b.cancel()
 	close(b.eventQueue)
 	b.wg.Wait()
+	b.closeAllRelays()
 	logging.Info("Broadcaster: All workers stopped")
 }
 
@@ -393,7 +411,7 @@ func (b *Broadcaster) publishToRelay(url string, event *nostr.Event) bool {
 
 	start := time.Now()
 
-	relay, err := nostr.RelayConnect(ctx, url)
+	relay, err := b.getOrConnectRelay(ctx, url)
 	if err != nil {
 		logging.DebugMethod("broadcaster", "publishToRelay", "Failed to connect to %s: %v", url, err)
 		// Track publish result
@@ -402,10 +420,15 @@ func (b *Broadcaster) publishToRelay(url string, event *nostr.Event) bool {
 		}
 		return false
 	}
-	defer relay.Close()
 
 	err = relay.Publish(ctx, *event)
 	elapsed := time.Since(start)
+
+	// A failed publish usually means the pooled connection died: drop it so the
+	// next event reconnects instead of failing forever on a dead socket.
+	if err != nil {
+		b.dropRelay(url)
+	}
 
 	success := err == nil
 
@@ -423,6 +446,125 @@ func (b *Broadcaster) publishToRelay(url string, event *nostr.Event) bool {
 	}
 
 	return success
+}
+
+// getOrConnectRelay returns a live connection for url, reusing the pooled one
+// when possible. A dead connection is replaced. The per-relay lock lets
+// different relays connect in parallel, so one slow relay does not block the
+// others.
+func (b *Broadcaster) getOrConnectRelay(ctx context.Context, url string) (*nostr.Relay, error) {
+	b.relayPoolMu.Lock()
+	entry, ok := b.relayPool[url]
+	if !ok {
+		entry = &pooledRelay{}
+		b.relayPool[url] = entry
+	}
+	b.relayPoolMu.Unlock()
+
+	entry.mu.Lock()
+	defer entry.mu.Unlock()
+
+	if entry.relay != nil && entry.relay.IsConnected() {
+		entry.lastUsed = time.Now()
+		return entry.relay, nil
+	}
+	if entry.relay != nil {
+		_ = entry.relay.Close()
+		entry.relay = nil
+	}
+	relay, err := nostr.RelayConnect(ctx, url)
+	if err != nil {
+		return nil, err
+	}
+	entry.relay = relay
+	entry.lastUsed = time.Now()
+	return relay, nil
+}
+
+// dropRelay closes and forgets the pooled connection for url, so the next
+// publish reconnects instead of failing forever on a dead socket.
+func (b *Broadcaster) dropRelay(url string) {
+	b.relayPoolMu.Lock()
+	entry, ok := b.relayPool[url]
+	delete(b.relayPool, url)
+	b.relayPoolMu.Unlock()
+	if !ok || entry == nil {
+		return
+	}
+	entry.mu.Lock()
+	if entry.relay != nil {
+		_ = entry.relay.Close()
+		entry.relay = nil
+	}
+	entry.mu.Unlock()
+}
+
+// relayPoolCleanup periodically closes connections that have been idle.
+func (b *Broadcaster) relayPoolCleanup() {
+	defer b.wg.Done()
+	ticker := time.NewTicker(5 * time.Minute)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			b.pruneIdleRelays(10 * time.Minute)
+		case <-b.ctx.Done():
+			return
+		}
+	}
+}
+
+// pruneIdleRelays closes pooled connections idle for longer than maxIdle.
+func (b *Broadcaster) pruneIdleRelays(maxIdle time.Duration) {
+	cutoff := time.Now().Add(-maxIdle)
+	b.relayPoolMu.Lock()
+	stale := make([]*pooledRelay, 0)
+	for url, entry := range b.relayPool {
+		entry.mu.Lock()
+		if entry.relay != nil && entry.lastUsed.Before(cutoff) {
+			stale = append(stale, entry)
+			delete(b.relayPool, url)
+		}
+		entry.mu.Unlock()
+	}
+	b.relayPoolMu.Unlock()
+	for _, entry := range stale {
+		entry.mu.Lock()
+		if entry.relay != nil {
+			_ = entry.relay.Close()
+			entry.relay = nil
+		}
+		entry.mu.Unlock()
+	}
+	if len(stale) > 0 {
+		logging.DebugMethod("broadcaster", "pruneIdleRelays", "Closed %d idle relay connections", len(stale))
+	}
+}
+
+// closeAllRelays closes every pooled connection.
+func (b *Broadcaster) closeAllRelays() {
+	b.relayPoolMu.Lock()
+	entries := make([]*pooledRelay, 0, len(b.relayPool))
+	for url, entry := range b.relayPool {
+		entries = append(entries, entry)
+		delete(b.relayPool, url)
+	}
+	b.relayPoolMu.Unlock()
+	for _, entry := range entries {
+		entry.mu.Lock()
+		if entry.relay != nil {
+			_ = entry.relay.Close()
+			entry.relay = nil
+		}
+		entry.mu.Unlock()
+	}
+}
+
+// relayPoolSize returns the number of pooled connections (for stats).
+func (b *Broadcaster) relayPoolSize() int {
+	b.relayPoolMu.Lock()
+	defer b.relayPoolMu.Unlock()
+	return len(b.relayPool)
 }
 
 // GetStatsName returns the name for this stats provider
@@ -461,6 +603,9 @@ func (b *Broadcaster) GetStats() json.JsonEntity {
 
 	// Add mandatory relays
 	obj.Set("mandatory_relays", json.NewJsonValue(len(b.mandatoryRelays)))
+
+	// Add pooled connection count
+	obj.Set("pool_size", json.NewJsonValue(b.relayPoolSize()))
 
 	// Add queue stats
 	queueObj := json.NewJsonObject()
